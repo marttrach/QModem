@@ -108,6 +108,7 @@ struct consumer {
 	pjsip_regc *regc;
 	pjsip_auth_clt_sess outbound_auth;
 	int outbound_auth_initialized;
+	pjsip_transport *outbound_transport;
 	pjsip_tx_data *outbound_invite;
 	pjsip_tx_data *lan_answer;
 	char dialog_contact[BINDING_SIZE];
@@ -205,6 +206,17 @@ static void schedule_outbound_register_retry(void)
 		delay);
 }
 
+/* A sent tx_data keeps only a bare transport pointer, which dangles once the
+ * connection drops.  Hold a reference to the latest registered flow instead. */
+static void hold_outbound_transport(pjsip_transport *transport)
+{
+	if (transport)
+		pjsip_transport_add_ref(transport);
+	if (app.outbound_transport)
+		pjsip_transport_dec_ref(app.outbound_transport);
+	app.outbound_transport = transport;
+}
+
 static void outbound_regc_cb(struct pjsip_regc_cbparam *param)
 {
 	if (!param)
@@ -212,6 +224,8 @@ static void outbound_regc_cb(struct pjsip_regc_cbparam *param)
 	app.outbound_registered = param->status == PJ_SUCCESS &&
 		param->code >= 200 && param->code < 300 && param->expiration > 0;
 	if (app.outbound_registered) {
+		if (param->rdata)
+			hold_outbound_transport(param->rdata->tp_info.transport);
 		uloop_timeout_cancel(&app.outbound_register_retry);
 		qmodem_voip_sip_registration_succeeded(&app.registration_retry);
 		if (strlen(app.outbound_aor) >= sizeof(app.binding)) {
@@ -939,12 +953,13 @@ static void send_dialog_bye(void)
 		return;
 	remote_tag = pj_str(app.call.remote_tag);
 	pj_strdup(bye->pool, &PJSIP_MSG_TO_HDR(bye->msg)->tag, &remote_tag);
-	/* Reuse the authenticated TLS flow, as ACK does. The Contact may name
-	 * an IP address rather than the configured certificate hostname. */
-	if (app.outbound && app.outbound_invite->tp_info.transport) {
+	/* Reuse the registered TLS flow. The Contact may name an IP address
+	 * rather than the configured certificate hostname. */
+	if (app.outbound && app.outbound_transport &&
+	    !app.outbound_transport->is_shutdown) {
 		pj_bzero(&selector, sizeof(selector));
 		selector.type = PJSIP_TPSELECTOR_TRANSPORT;
-		selector.u.transport = app.outbound_invite->tp_info.transport;
+		selector.u.transport = app.outbound_transport;
 		status = pjsip_tx_data_set_transport(bye, &selector);
 		if (status != PJ_SUCCESS) {
 			pjsip_tx_data_dec_ref(bye);
@@ -1029,7 +1044,7 @@ static pj_status_t send_outbound_ack(pjsip_tx_data *invite,
 	pjsip_tx_data *ack = NULL;
 	pjsip_tpselector selector;
 	pj_status_t status;
-	if (!invite || !response || !invite->tp_info.transport)
+	if (!invite || !response || !response->tp_info.transport)
 		return PJ_EINVAL;
 	contact = (pjsip_contact_hdr *)pjsip_msg_find_hdr(
 		response->msg_info.msg, PJSIP_H_CONTACT, NULL);
@@ -1043,7 +1058,8 @@ static pj_status_t send_outbound_ack(pjsip_tx_data *invite,
 		contact->uri, from, to, NULL, call_id, cseq->cseq, NULL, &ack);
 	pj_bzero(&selector, sizeof(selector));
 	selector.type = PJSIP_TPSELECTOR_TRANSPORT;
-	selector.u.transport = invite->tp_info.transport;
+	/* The response holds its transport; the INVITE does not. */
+	selector.u.transport = response->tp_info.transport;
 	if (status == PJ_SUCCESS)
 		status = pjsip_tx_data_set_transport(ack, &selector);
 	if (status == PJ_SUCCESS)
@@ -2433,6 +2449,7 @@ int main(int argc, char **argv)
 		(void)pjsip_regc_destroy(app.regc);
 		app.regc = NULL;
 	}
+	hold_outbound_transport(NULL);
 	if (app.outbound_auth_initialized)
 		(void)pjsip_auth_clt_deinit(&app.outbound_auth);
 	pjsip_endpt_destroy(app.endpoint);

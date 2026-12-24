@@ -19,6 +19,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "sip_gateway.h"
+#include <openssl/sha.h>
 #include "sip_activation.h"
 #include "g711.h"
 #include "sip_registration.h"
@@ -56,6 +57,7 @@
 #define UBUS_ACTION_TIMEOUT_MS 30000
 #define DEFAULT_PIDFILE "/var/run/qmodem_voip_sip_consumer.pid"
 #define MEDIA_ATTACH_RETRY_MS 250
+#define LAN_ACK_WAIT_MS 32000
 #define MEDIA_ATTACH_RETRY_MAX 20
 #define EVENT_LOOP_SLICE_MS 10
 
@@ -93,6 +95,8 @@ struct consumer {
 	unsigned media_attach_attempts;
 	struct sockaddr_in rtp_peer;
 	enum qmodem_voip_media_codec rtp_codec;
+	struct uloop_timeout rtp_clock;
+	uint32_t last_capture_ms;
 	uint16_t rtp_sequence;
 	uint32_t rtp_timestamp;
 	uint32_t rtp_ssrc;
@@ -105,7 +109,11 @@ struct consumer {
 	pjsip_auth_clt_sess outbound_auth;
 	int outbound_auth_initialized;
 	pjsip_tx_data *outbound_invite;
+	pjsip_tx_data *lan_answer;
 	char dialog_contact[BINDING_SIZE];
+	int lan_acked;
+	int lan_bye_pending;
+	struct uloop_timeout lan_bye_timeout;
 	char outbound_server[256];
 	char outbound_server_uri[384];
 	char outbound_username[QMODEM_VOIP_SIP_USERNAME_SIZE];
@@ -115,6 +123,7 @@ struct consumer {
 	char incoming_number[64];
 	int incoming_caller_id_withheld;
 	int incoming_ringing;
+	struct uloop_timeout incoming_offer_timeout;
 	int invite_alerted;
 	unsigned outbound_port;
 	unsigned outbound_interval;
@@ -124,9 +133,15 @@ struct consumer {
 	char direction[9];
 	char pidfile[128];
 	char sms_modem[64];
+	char group[64];
+	char modem_id[64];
+	char voice_object[96];
+	char credentials_path[256];
+	int voice_enabled;
+	unsigned rtp_start;
 	unsigned listen_port;
 	struct ubus_object ubus_object;
-	char ubus_object_name[32];
+	char ubus_object_name[160];
 	struct {
 		struct ubus_request_data request;
 		struct uloop_timeout timeout;
@@ -164,6 +179,7 @@ static void resend_incoming_invite(void);
 static int rtp_open(void);
 static int attach_media(void);
 static void outbound_register(void);
+static void lan_bye_flush(void);
 
 static uint32_t registration_retry_entropy(void)
 {
@@ -529,7 +545,7 @@ static int ubus_action(const char *action, const char *number)
 	struct blob_buf buffer = { 0 };
 	uint32_t object;
 	int result;
-	if (!app.ubus || ubus_lookup_id(app.ubus, "qmodem_voip", &object) != 0)
+	if (!app.voice_enabled || !app.ubus || ubus_lookup_id(app.ubus, app.voice_object, &object) != 0)
 		return -1;
 	blob_buf_init(&buffer, 0);
 	blobmsg_add_string(&buffer, "endpoint",
@@ -539,12 +555,14 @@ static int ubus_action(const char *action, const char *number)
 	result = ubus_invoke(app.ubus, object, action, buffer.head, NULL, NULL,
 			     UBUS_ACTION_TIMEOUT_MS);
 	blob_buf_free(&buffer);
+	if (result != 0)
+		syslog(LOG_WARNING, "qmodem_voip sip: action %s failed ubus=%d", action, result);
 	return result == 0 ? 0 : -1;
 }
 
 static int ubus_lookup_voip(uint32_t *object)
 {
-	if (!app.ubus || ubus_lookup_id(app.ubus, "qmodem_voip", object) != 0)
+	if (!app.voice_enabled || !app.ubus || ubus_lookup_id(app.ubus, app.voice_object, object) != 0)
 		return -1;
 	return 0;
 }
@@ -658,9 +676,9 @@ static int set_lan_answer(pjsip_rx_data *request, pjsip_tx_data *response,
 		return -1;
 	length = snprintf(body, sizeof(body),
 		"v=0\r\no=qmodem_voip 1 1 IN IP4 %s\r\ns=QModem VoIP\r\n"
-		"c=IN IP4 %s\r\nt=0 0\r\nm=audio 40000 RTP/AVP %s\r\n%s"
+		"c=IN IP4 %s\r\nt=0 0\r\nm=audio %u RTP/AVP %s\r\n%s"
 		"a=rtpmap:101 telephone-event/8000\r\na=sendrecv\r\n",
-		address, address, payloads, rtpmap);
+		address, address, app.rtp_start, payloads, rtpmap);
 	if (length < 0 || length >= (int)sizeof(body))
 		return -1;
 	to = (pjsip_to_hdr *)pjsip_msg_find_hdr(response->msg, PJSIP_H_TO, NULL);
@@ -691,6 +709,32 @@ static int set_lan_answer(pjsip_rx_data *request, pjsip_tx_data *response,
 	text = pj_str(body);
 	response->msg->body = pjsip_msg_body_create(response->pool, &type, &subtype, &text);
 	return response->msg->body ? 0 : -1;
+}
+
+static void remember_lan_answer(pjsip_tx_data *response)
+{
+	if (app.lan_answer)
+		pjsip_tx_data_dec_ref(app.lan_answer);
+	app.lan_answer = response;
+	app.lan_acked = 0;
+	app.lan_bye_pending = 0;
+	uloop_timeout_cancel(&app.lan_bye_timeout);
+	if (response)
+		pjsip_tx_data_add_ref(response);
+}
+
+static void save_dialog_contact(pjsip_rx_data *request)
+{
+	pjsip_contact_hdr *contact;
+	int length;
+
+	contact = (pjsip_contact_hdr *)pjsip_msg_find_hdr(request->msg_info.msg,
+		PJSIP_H_CONTACT, NULL);
+	if (!contact || !contact->uri)
+		return;
+	length = pjsip_uri_print(PJSIP_URI_IN_CONTACT_HDR, contact->uri,
+		app.dialog_contact, sizeof(app.dialog_contact) - 1);
+	app.dialog_contact[length > 0 ? length : 0] = '\0';
 }
 
 static void invite_call(pjsip_rx_data *request)
@@ -749,6 +793,11 @@ static void invite_call(pjsip_rx_data *request)
 		return;
 	}
 	app.media = media;
+	if (app.lan_bye_pending)
+		lan_bye_flush();
+	remember_lan_answer(NULL);
+	app.dialog_contact[0] = '\0';
+	save_dialog_contact(request);
 	if (pjsip_endpt_create_response(app.endpoint, request, PJSIP_SC_OK, NULL,
 				       &response) != PJ_SUCCESS ||
 	    set_lan_answer(request, response, media.payload_type) != 0 ||
@@ -816,9 +865,11 @@ static int in_dialog_media_refresh(pjsip_rx_data *request)
 	if (pjsip_endpt_send_response2(app.endpoint, request, response, NULL, NULL) !=
 	    PJ_SUCCESS)
 		pjsip_tx_data_dec_ref(response);
-	else
+	else {
+		save_dialog_contact(request);
 		syslog(LOG_INFO, "qmodem_voip sip: accepted in-dialog INVITE refresh cseq %u",
 		       cseq);
+	}
 	return 0;
 }
 
@@ -831,10 +882,10 @@ static int set_incoming_offer(pjsip_tx_data *request)
 	int length = snprintf(body, sizeof(body),
 		"v=0\r\no=qmodem_voip 1 1 IN IP4 %s\r\n"
 		"s=QModem VoIP\r\nc=IN IP4 %s\r\nt=0 0\r\n"
-		"m=audio 40000 RTP/AVP 8 0 101\r\n"
+		"m=audio %u RTP/AVP 8 0 101\r\n"
 		"a=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\n"
 		"a=rtpmap:101 telephone-event/8000\r\na=sendrecv\r\n",
-		app.lan_address, app.lan_address);
+		app.lan_address, app.lan_address, app.rtp_start);
 	if (length < 0 || length >= (int)sizeof(body))
 		return -1;
 	text = pj_str(body);
@@ -862,6 +913,8 @@ static void send_dialog_bye(void)
 	pjsip_cseq_hdr *cseq;
 	pjsip_uri *target;
 	pj_str_t remote_tag;
+	pjsip_tpselector selector;
+	pj_status_t status;
 	unsigned next_cseq;
 
 	if (!app.call.active || !app.call.established || !app.outbound_invite ||
@@ -886,8 +939,68 @@ static void send_dialog_bye(void)
 		return;
 	remote_tag = pj_str(app.call.remote_tag);
 	pj_strdup(bye->pool, &PJSIP_MSG_TO_HDR(bye->msg)->tag, &remote_tag);
+	/* Reuse the authenticated TLS flow, as ACK does. The Contact may name
+	 * an IP address rather than the configured certificate hostname. */
+	if (app.outbound && app.outbound_invite->tp_info.transport) {
+		pj_bzero(&selector, sizeof(selector));
+		selector.type = PJSIP_TPSELECTOR_TRANSPORT;
+		selector.u.transport = app.outbound_invite->tp_info.transport;
+		status = pjsip_tx_data_set_transport(bye, &selector);
+		if (status != PJ_SUCCESS) {
+			pjsip_tx_data_dec_ref(bye);
+			return;
+		}
+	}
+	status = pjsip_endpt_send_request(app.endpoint, bye, 30000, NULL, NULL);
+	if (status != PJ_SUCCESS)
+		syslog(LOG_WARNING, "qmodem_voip sip: cellular release BYE send failed status=%d", (int)status);
+}
+
+static void send_lan_bye(void)
+{
+	pjsip_method method;
+	pjsip_tx_data *bye = NULL;
+	pjsip_uri *target;
+	pjsip_hdr *record_route;
+
+	if (!app.lan_answer || !app.dialog_contact[0])
+		return;
+	pjsip_method_set(&method, PJSIP_BYE_METHOD);
+	target = pjsip_parse_uri(app.lan_answer->pool, app.dialog_contact,
+		strlen(app.dialog_contact), 0);
+	if (!target)
+		return;
+	if (pjsip_endpt_create_request_from_hdr(app.endpoint, &method, target,
+		(pjsip_from_hdr *)PJSIP_MSG_TO_HDR(app.lan_answer->msg),
+		(pjsip_to_hdr *)PJSIP_MSG_FROM_HDR(app.lan_answer->msg), NULL,
+		PJSIP_MSG_CID_HDR(app.lan_answer->msg), 1, NULL, &bye) != PJ_SUCCESS)
+		return;
+	for (record_route = (pjsip_hdr *)pjsip_msg_find_hdr(app.lan_answer->msg,
+		     PJSIP_H_RECORD_ROUTE, NULL);
+	     record_route;
+	     record_route = (pjsip_hdr *)pjsip_msg_find_hdr(app.lan_answer->msg,
+		     PJSIP_H_RECORD_ROUTE, record_route->next)) {
+		pjsip_route_hdr *route = (pjsip_route_hdr *)pjsip_hdr_clone(bye->pool,
+			record_route);
+		pjsip_routing_hdr_set_route(route);
+		pjsip_msg_add_hdr(bye->msg, (pjsip_hdr *)route);
+	}
 	if (pjsip_endpt_send_request(app.endpoint, bye, 30000, NULL, NULL) != PJ_SUCCESS)
 		syslog(LOG_WARNING, "qmodem_voip sip: cellular release BYE send failed");
+}
+
+static void lan_bye_flush(void)
+{
+	send_lan_bye();
+	remember_lan_answer(NULL);
+	app.dialog_contact[0] = '\0';
+}
+
+static void lan_bye_wait(struct uloop_timeout *timeout)
+{
+	(void)timeout;
+	syslog(LOG_INFO, "qmodem_voip sip: no ACK from SIP phone, sending BYE");
+	lan_bye_flush();
 }
 
 static void send_invite_cancel(void)
@@ -1006,6 +1119,53 @@ static void incoming_invite_cb(void *token, pjsip_event *event)
 
 static void send_incoming_invite(void);
 
+static int incoming_number_valid(void)
+{
+	const char *number = app.incoming_number;
+	if (*number == '+')
+		number++;
+	return *number && strspn(number, "0123456789") == strlen(number);
+}
+
+static void set_incoming_identity(pjsip_tx_data *request)
+{
+	pjsip_from_hdr *from = PJSIP_MSG_FROM_HDR(request->msg);
+	const char *display = app.incoming_caller_id_withheld ? "Anonymous" :
+		(incoming_number_valid() ? app.incoming_number : "Unknown");
+	if (from)
+		pj_strdup2(request->pool, &((pjsip_name_addr *)from->uri)->display, display);
+	if (app.incoming_caller_id_withheld)
+		add_string_header(request, "Privacy", "id");
+	if (!app.incoming_caller_id_withheld && incoming_number_valid()) {
+		char asserted_identity[160];
+		(void)snprintf(asserted_identity, sizeof(asserted_identity), "<sip:%s@%s>",
+			app.incoming_number, app.lan_address);
+		add_string_header(request, "P-Asserted-Identity", asserted_identity);
+	}
+}
+
+static void incoming_offer_timeout(struct uloop_timeout *timeout)
+{
+	(void)timeout;
+	if (app.incoming_ringing)
+		send_incoming_invite();
+}
+
+static void offer_incoming_call(void)
+{
+	if (!app.incoming_ringing || app.call.active)
+		return;
+	if (incoming_number_valid() || app.incoming_caller_id_withheld) {
+		uloop_timeout_cancel(&app.incoming_offer_timeout);
+		send_incoming_invite();
+	} else if (!app.incoming_offer_timeout.pending) {
+		/* RING commonly precedes CLIP or the CLCC response.  Bound the
+		 * wait so unidentified calls still reach the SIP phone. */
+		app.incoming_offer_timeout.cb = incoming_offer_timeout;
+		uloop_timeout_set(&app.incoming_offer_timeout, 1000);
+	}
+}
+
 static void resend_incoming_invite(void)
 {
 	if (app.outbound || !app.incoming_ringing || app.call.established)
@@ -1036,6 +1196,8 @@ static void send_incoming_invite(void)
 	pjsip_cid_hdr *cid;
 	if (!binding_active() || app.call.active)
 		return;
+	if (app.lan_bye_pending)
+		lan_bye_flush();
 	(void)snprintf(address, sizeof(address), "%s:%s@%s:%u%s",
 		app.outbound ? "sips" : "sip", app.username, app.lan_address,
 		app.listen_port, app.outbound ? ";transport=tls" : "");
@@ -1046,13 +1208,7 @@ static void send_incoming_invite(void)
 					      &contact, NULL, 1, NULL, &request) != PJ_SUCCESS ||
 		set_incoming_offer(request) != 0)
 		return;
-	if (!app.incoming_caller_id_withheld && app.incoming_number[0] &&
-		strspn(app.incoming_number, "0123456789+") == strlen(app.incoming_number)) {
-		char asserted_identity[160];
-		(void)snprintf(asserted_identity, sizeof(asserted_identity), "<sip:%s@%s>",
-			app.incoming_number, app.lan_address);
-		add_string_header(request, "P-Asserted-Identity", asserted_identity);
-	}
+	set_incoming_identity(request);
 	cid = (pjsip_cid_hdr *)pjsip_msg_find_hdr(request->msg, PJSIP_H_CALL_ID, NULL);
 	if (!cid || copy_pj_string(call_id, sizeof(call_id), &cid->id) != 0 ||
 	    qmodem_voip_sip_call_begin(&app.call, QMODEM_VOIP_SIP_CALL_CELLULAR,
@@ -1089,6 +1245,7 @@ static pj_bool_t on_response(pjsip_rx_data *response)
 		return PJ_FALSE;
 	}
 	if (status >= 200 && status < 300) {
+		syslog(LOG_INFO, "qmodem_voip sip: received answer active=%d established=%d", app.call.active, app.call.established);
 		pj_status_t ack_status = send_outbound_ack(app.outbound_invite, response);
 		char remote_tag[QMODEM_VOIP_SIP_TAG_SIZE];
 		pjsip_msg_body *body = response->msg_info.msg->body;
@@ -1113,8 +1270,12 @@ static pj_bool_t on_response(pjsip_rx_data *response)
 			 * attached the RTP/local media socket, so the call looked connected
 			 * while no modem PCM could reach the SIP peer.  Answer first so the
 			 * daemon has an active revision, then bind both media directions. */
-			if (ubus_action("answer", NULL) == 0 && rtp_open() == 0 &&
-				attach_media() == 0 && response->msg_info.to &&
+			int answer_status = ubus_action("answer", NULL);
+			int rtp_status = answer_status == 0 ? rtp_open() : -1;
+			int attach_status = rtp_status == 0 ? attach_media() : -1;
+			syslog(LOG_INFO, "qmodem_voip sip: answer=%d rtp=%d attach=%d active=%d",
+				answer_status, rtp_status, attach_status, app.call.active);
+			if (answer_status == 0 && rtp_status == 0 && attach_status == 0 && response->msg_info.to &&
 			    copy_pj_string(remote_tag, sizeof(remote_tag),
 				&response->msg_info.to->tag) == 0)
 				(void)qmodem_voip_sip_call_establish(&app.call, remote_tag);
@@ -1174,6 +1335,11 @@ static void end_call(pjsip_rx_data *request, int cancel)
 	      strcmp(remote_tag, app.call.remote_tag) == 0) &&
 	    !authenticate(request))
 		return;
+	if (!cancel && app.lan_bye_pending &&
+	    pj_strcmp2(&PJSIP_MSG_CID_HDR(app.lan_answer->msg)->id, call_id) == 0) {
+		remember_lan_answer(NULL);
+		app.dialog_contact[0] = '\0';
+	}
 	syslog(LOG_INFO,
 		"qmodem_voip sip: received %s call-id=%s tag=%s branch=%s cseq=%u stored-active=%u stored-origin=%u stored-tag=%s stored-branch=%s stored-cseq=%u established=%u",
 		cancel ? "CANCEL" : "BYE", call_id, remote_tag, branch, cseq,
@@ -1196,6 +1362,7 @@ static void end_call(pjsip_rx_data *request, int cancel)
 			app.pending_lan_response = NULL;
 			release_pending_lan_response();
 		}
+		remember_lan_answer(NULL);
 		(void)stop_media();
 	}
 	send_response(request, status, PJ_FALSE, PJ_FALSE);
@@ -1218,19 +1385,29 @@ static void sms_send_reply(struct ubus_request *request, int type,
 
 static int message_request_id(pjsip_rx_data *request, char output[64])
 {
-	const pj_str_t *call_id;
-	size_t offset = 0;
-	if (!request->msg_info.cid || !request->msg_info.cseq)
-		return -1;
-	call_id = &request->msg_info.cid->id;
-	for (pj_ssize_t i = 0; i < call_id->slen && offset < 44; i++) {
-		unsigned char c = (unsigned char)call_id->ptr[i];
-		output[offset++] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') || c == '_' || c == '-') ? (char)c : '_';
-	}
-	(void)snprintf(output + offset, 64 - offset, "-%ld-%s",
-		(long)request->msg_info.cseq->cseq, app.direction);
-	return 0;
+    pj_str_t name = pj_str((char *)"X-Gateway-Delivery-ID");
+    pjsip_generic_string_hdr *header = pjsip_msg_find_hdr_by_name(request->msg_info.msg, &name, NULL);
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    char *input;
+    size_t length, i;
+    if (header) {
+        if (header->hvalue.slen != 64) return -1;
+        for (i=0; i<64; i++) if (!isxdigit((unsigned char)header->hvalue.ptr[i])) return -1;
+        SHA256((const unsigned char *)header->hvalue.ptr, 64, digest);
+    } else {
+        if (!request->msg_info.cid || !request->msg_info.cseq) return -1;
+        length=(size_t)request->msg_info.cid->id.slen;
+        input=malloc(length+64);
+        if(!input)return -1;
+        memcpy(input,request->msg_info.cid->id.ptr,length);
+        length += (size_t)snprintf(input+length,64,":%ld:%s",(long)request->msg_info.cseq->cseq,app.direction);
+        SHA256((unsigned char *)input,length,digest);
+        free(input);
+    }
+    /* SMSD accepts 63-byte IDs. 240 digest bits plus a namespace fit its bound. */
+    memcpy(output,"gw-",3);
+    for(i=0;i<30;i++) snprintf(output+3+i*2,3,"%02x",digest[i]);
+    return 0;
 }
 
 static void message_to_sms(pjsip_rx_data *request)
@@ -1413,6 +1590,7 @@ static int send_message_method(struct ubus_context *context, struct ubus_object 
 	if (values[MESSAGE_SENDER])
 		add_string_header(tx, "X-QModem-SMS-From", blobmsg_get_string(values[MESSAGE_SENDER]));
 	add_string_header(tx, "X-QModem-Message-ID", blobmsg_get_string(values[MESSAGE_ID]));
+	add_string_header(tx, "X-Gateway-Delivery-ID", blobmsg_get_string(values[MESSAGE_ID]));
 	ubus_defer_request(app.ubus, request, &app.pending_message.request);
 	app.pending_message.active = 1;
 	app.pending_message.auth_retried = 0;
@@ -1447,9 +1625,12 @@ static int sip_status_method(struct ubus_context *context, struct ubus_object *o
 			app.registration_retry.scheduled_delay_ms);
 	}
 	blobmsg_add_u8(&buffer, "voipd_available",
-		ubus_lookup_id(context, "qmodem_voip", &id) == 0);
+		ubus_lookup_id(context, app.voice_object, &id) == 0);
 	blobmsg_add_u8(&buffer, "smsd_available",
 		ubus_lookup_id(context, "qmodem.sms", &id) == 0);
+	blobmsg_add_string(&buffer, "group", app.group);
+	blobmsg_add_string(&buffer, "modem_id", app.modem_id);
+	blobmsg_add_u8(&buffer, "voip_enabled", app.voice_enabled);
 	blobmsg_add_u8(&buffer, "sms_enabled", app.sms_modem[0] != '\0');
 	ubus_send_reply(context, request, buffer.head);
 	blob_buf_free(&buffer);
@@ -1481,7 +1662,11 @@ static pj_bool_t on_request(pjsip_rx_data *request)
 	}
 	if (method->id == PJSIP_INVITE_METHOD ||
 	    (method->id == PJSIP_OTHER_METHOD && str_equal(&method->name, "UPDATE"))) {
-		if (in_dialog_media_refresh(request) == 0)
+		if (!app.voice_enabled) {
+            send_response(request, PJSIP_SC_SERVICE_UNAVAILABLE, PJ_FALSE, PJ_FALSE);
+            return PJ_TRUE;
+        }
+        if (in_dialog_media_refresh(request) == 0)
 			return PJ_TRUE;
 		if (method->id == PJSIP_INVITE_METHOD)
 			invite_call(request);
@@ -1490,6 +1675,13 @@ static pj_bool_t on_request(pjsip_rx_data *request)
 		return PJ_TRUE;
 	}
 	if (method->id == PJSIP_ACK_METHOD) {
+		if (app.lan_answer && request->msg_info.cid &&
+		    pj_strcmp(&request->msg_info.cid->id,
+			    &PJSIP_MSG_CID_HDR(app.lan_answer->msg)->id) == 0) {
+			app.lan_acked = 1;
+			if (app.lan_bye_pending)
+				lan_bye_flush();
+		}
 		return PJ_TRUE;
 	}
 	if (method->id == PJSIP_OTHER_METHOD && str_equal(&method->name, "MESSAGE")) {
@@ -1525,6 +1717,7 @@ static uint32_t monotonic_ms(void)
 
 static void detach_media(void)
 {
+	uloop_timeout_cancel(&app.rtp_clock);
 	if (app.media_fd_event.fd >= 0) {
 		uloop_fd_delete(&app.media_fd_event);
 		app.media_fd_event.fd = -1;
@@ -1559,7 +1752,7 @@ static int rtp_open(void)
 	flags = fcntl(fd, F_GETFL, 0);
 	local.sin_family = AF_INET;
 	local.sin_addr.s_addr = htonl(INADDR_ANY);
-	local.sin_port = htons(QMODEM_VOIP_RTP_PORT);
+	local.sin_port = htons((uint16_t)app.rtp_start);
 	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0 ||
 	    bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
 		(void)close(fd);
@@ -1569,26 +1762,10 @@ static int rtp_open(void)
 	return 0;
 }
 
-static void media_readable(struct uloop_fd *event, unsigned events)
+static void send_rtp_samples(const int16_t *samples)
 {
-	struct qmodem_voip_media_socket_message message;
-	struct qmodem_voip_media_socket_pcm pcm;
 	uint8_t packet[RTP_PACKET_SIZE] = { 0 };
-	int result;
 	int i;
-	(void)events;
-	(void)event;
-	result = qmodem_voip_media_socket_client_read(&app.media_sock, &message);
-	if (result < 0) {
-		stop_media();
-		return;
-	}
-	if (result == 0)
-		return;
-	if (message.header.type != QMODEM_VOIP_MEDIA_SOCKET_PCM_CAPTURE ||
-	    message.header.payload_length != sizeof(pcm))
-		return;
-	memcpy(&pcm, &message.body.pcm, sizeof(pcm));
 	packet[0] = 0x80;
 	packet[1] = (uint8_t)app.rtp_codec;
 	packet[2] = (uint8_t)(app.rtp_sequence >> 8);
@@ -1601,7 +1778,7 @@ static void media_readable(struct uloop_fd *event, unsigned events)
 	packet[9] = (uint8_t)(app.rtp_ssrc >> 16);
 	packet[10] = (uint8_t)(app.rtp_ssrc >> 8);
 	packet[11] = (uint8_t)app.rtp_ssrc;
-	if (g711_bridge_encode(app.rtp_codec, pcm.samples,
+	if (g711_bridge_encode(app.rtp_codec, samples,
 		QMODEM_VOIP_MEDIA_SAMPLES, &packet[RTP_HEADER_SIZE]) != 0)
 		return;
 	if (app.rtp_attached && app.rtp_fd >= 0 &&
@@ -1615,6 +1792,40 @@ static void media_readable(struct uloop_fd *event, unsigned events)
 	app.rtp_timestamp += QMODEM_VOIP_MEDIA_SAMPLES;
 	for (i = 0; i < (int)sizeof(packet); i++)
 		packet[i] = 0;
+}
+
+static void rtp_clock_tick(struct uloop_timeout *timeout)
+{
+	int16_t silence[QMODEM_VOIP_MEDIA_SAMPLES] = { 0 };
+	(void)timeout;
+	if (!app.rtp_attached)
+		return;
+	if ((uint32_t)(monotonic_ms() - app.last_capture_ms) >= 40U)
+		send_rtp_samples(silence);
+	if (app.rtp_attached)
+		uloop_timeout_set(&app.rtp_clock, 20);
+}
+
+static void media_readable(struct uloop_fd *event, unsigned events)
+{
+	struct qmodem_voip_media_socket_message message;
+	struct qmodem_voip_media_socket_pcm pcm;
+	int result;
+	(void)events;
+	(void)event;
+	result = qmodem_voip_media_socket_client_read(&app.media_sock, &message);
+	if (result < 0) {
+		stop_media();
+		return;
+	}
+	if (result == 0)
+		return;
+	if (message.header.type != QMODEM_VOIP_MEDIA_SOCKET_PCM_CAPTURE ||
+	    message.header.payload_length != sizeof(pcm))
+		return;
+	memcpy(&pcm, &message.body.pcm, sizeof(pcm));
+	app.last_capture_ms = monotonic_ms();
+	send_rtp_samples(pcm.samples);
 }
 
 static int media_playback_to_modem(const uint8_t *packet, size_t length)
@@ -1766,6 +1977,9 @@ static int attach_media(void)
 	uloop_fd_add(&app.rtp_fd_event, ULOOP_READ);
 	app.media_attached = 1;
 	app.rtp_attached = 1;
+	app.last_capture_ms = monotonic_ms() - 40U;
+	app.rtp_clock.cb = rtp_clock_tick;
+	uloop_timeout_set(&app.rtp_clock, 0);
 	return 0;
 }
 
@@ -1811,11 +2025,13 @@ static void media_attach_retry(struct uloop_timeout *timeout)
 
 	response = app.pending_lan_response;
 	app.pending_lan_response = NULL;
+	remember_lan_answer(response);
 	send_status = pjsip_endpt_send_response(app.endpoint,
 		&app.pending_lan_response_addr, response, NULL, NULL);
 	if (send_status != PJ_SUCCESS) {
 		syslog(LOG_WARNING, "qmodem_voip sip: active response failed");
 		pjsip_tx_data_dec_ref(response);
+		remember_lan_answer(NULL);
 		stop_media();
 	} else {
 		char remote_tag[QMODEM_VOIP_SIP_TAG_SIZE];
@@ -1840,7 +2056,8 @@ static void consumer_event(struct ubus_context *context,
 		{ .name = "revision", .type = BLOBMSG_TYPE_UNSPEC },
 		{ .name = "remote_number", .type = BLOBMSG_TYPE_STRING },
 		{ .name = "caller_id_withheld", .type = BLOBMSG_TYPE_UNSPEC },
-		{ .name = "answer_owner", .type = BLOBMSG_TYPE_STRING }
+		{ .name = "answer_owner", .type = BLOBMSG_TYPE_STRING },
+		{ .name = "modem_id", .type = BLOBMSG_TYPE_STRING }
 	};
 	struct blob_attr *values[ARRAY_SIZE(policy)] = { 0 };
 	const char *event, *state, *owner;
@@ -1850,6 +2067,8 @@ static void consumer_event(struct ubus_context *context,
 	(void)type;
 	blobmsg_parse(policy, ARRAY_SIZE(policy), values, blob_data(message),
 		      blob_len(message));
+	if (!app.voice_enabled || (app.modem_id[0] && (!values[6] || strcmp(blobmsg_get_string(values[6]), app.modem_id))))
+		return;
 	if (!values[0] || !values[1])
 		return;
 	if (values[3])
@@ -1867,6 +2086,11 @@ static void consumer_event(struct ubus_context *context,
 	state = blobmsg_get_string(values[1]);
 	owner = values[5] ? blobmsg_get_string(values[5]) : "none";
 	app.incoming_ringing = strcmp(state, "incoming_ringing") == 0;
+	if (!app.incoming_ringing) {
+		uloop_timeout_cancel(&app.incoming_offer_timeout);
+		app.incoming_number[0] = '\0';
+		app.incoming_caller_id_withheld = 0;
+	}
 	ended = strcmp(event, "release") == 0 ||
 		(app.call.active && (strcmp(state, "idle") == 0 ||
 		 strcmp(state, "disabled") == 0 || strcmp(state, "fault") == 0)) ||
@@ -1875,6 +2099,10 @@ static void consumer_event(struct ubus_context *context,
 		 strcmp(owner, "none") != 0 &&
 		 strcmp(owner, app.outbound ? "external_sip" : "lan_sip") != 0);
 	if (ended) {
+		syslog(LOG_INFO, "qmodem_voip sip: end event=%s state=%s active=%d established=%d origin=%d",
+			 event, state, app.call.active, app.call.established, app.call.origin);
+		int lan_bye = app.call.active && app.call.established &&
+			app.call.origin == QMODEM_VOIP_SIP_CALL_LAN && app.lan_answer;
 		app.incoming_number[0] = '\0';
 		app.incoming_caller_id_withheld = 0;
 		uloop_timeout_cancel(&app.media_attach_timeout);
@@ -1894,21 +2122,31 @@ static void consumer_event(struct ubus_context *context,
 		detach_media();
 		qmodem_voip_sip_call_release(&app.call);
 		remember_outbound_invite(NULL);
-		app.dialog_contact[0] = '\0';
+		if (lan_bye && !app.lan_acked) {
+			app.lan_bye_pending = 1;
+			uloop_timeout_set(&app.lan_bye_timeout, LAN_ACK_WAIT_MS);
+		} else if (lan_bye) {
+			lan_bye_flush();
+		} else {
+			remember_lan_answer(NULL);
+			app.dialog_contact[0] = '\0';
+		}
 	} else if (strcmp(event, "call_state") == 0 && strcmp(state, "active") == 0 &&
 		   app.call.active) {
 		if (app.pending_lan_response && !app.media_attach_timeout.pending) {
 			app.media_attach_attempts = 0;
 			uloop_timeout_set(&app.media_attach_timeout, 0);
 		}
-	} else if (strcmp(event, "ring") == 0)
-		send_incoming_invite();
+	} else if (app.incoming_ringing &&
+		   (strcmp(event, "ring") == 0 || strcmp(event, "caller_id") == 0 ||
+		    strcmp(event, "call_state") == 0))
+		offer_incoming_call();
 }
 
 static int load_credentials(void)
 {
 	struct qmodem_voip_sip_credentials credentials;
-	if (qmodem_voip_sip_read_credentials(QMODEM_VOIP_SIP_CONFIG, &credentials) != 0)
+	if (qmodem_voip_sip_read_credentials(app.credentials_path, &credentials) != 0)
 		return -1;
 	memcpy(app.username, credentials.username, sizeof(app.username));
 	memcpy(app.ha1, credentials.ha1, sizeof(app.ha1));
@@ -1998,10 +2236,14 @@ int main(int argc, char **argv)
 	(void)snprintf(app.direction, sizeof(app.direction), "%s", "inbound");
 	(void)snprintf(app.pidfile, sizeof(app.pidfile), "%s", DEFAULT_PIDFILE);
 	app.listen_port = 5060;
+	app.voice_enabled = 1;
+	app.rtp_start = 40000;
+	strcpy(app.voice_object, "qmodem_voip");
+	strcpy(app.credentials_path, QMODEM_VOIP_SIP_CONFIG);
 	if (argc < 7 || strcmp(argv[1], "--listen-address") != 0 ||
 	    strcmp(argv[3], "--advertise-address") != 0 ||
 	    strcmp(argv[5], "--media-socket-path") != 0 ||
-	    strcmp(argv[2], "0.0.0.0") != 0 ||
+	    (strcmp(argv[2], "0.0.0.0") && strcmp(argv[2], argv[4])) ||
 	    !qmodem_voip_sip_valid_lan_address(argv[4]) ||
 	    !advertise_address_is_local_voice(argv[4]) ||
 	    !argv[6][0] ||
@@ -2026,7 +2268,19 @@ int main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--sms-modem") == 0 && i + 1 < argc) {
 			if (copy_config_value(app.sms_modem, sizeof(app.sms_modem), argv[++i]) != 0)
 				return 2;
-		} else if (strcmp(argv[i], "--listen-port") == 0 && i + 1 < argc) {
+		} else if (strcmp(argv[i], "--group") == 0 && i + 1 < argc) {
+            if (copy_config_value(app.group, sizeof(app.group), argv[++i]) != 0) return 2;
+        } else if (strcmp(argv[i], "--modem-id") == 0 && i + 1 < argc) {
+            if (copy_config_value(app.modem_id, sizeof(app.modem_id), argv[++i]) != 0) return 2;
+        } else if (strcmp(argv[i], "--voice-enabled") == 0 && i + 1 < argc) {
+            app.voice_enabled = !strcmp(argv[++i], "1");
+        } else if (strcmp(argv[i], "--credentials") == 0 && i + 1 < argc) {
+            if (copy_config_value(app.credentials_path, sizeof(app.credentials_path), argv[++i]) != 0) return 2;
+        } else if (strcmp(argv[i], "--rtp-start") == 0 && i + 1 < argc) {
+            char *end; unsigned long port = strtoul(argv[++i], &end, 10);
+            if (*end || port < 1024 || port > 65534) return 2;
+            app.rtp_start = (unsigned)port;
+        } else if (strcmp(argv[i], "--listen-port") == 0 && i + 1 < argc) {
 			char *end = NULL;
 			unsigned long port = strtoul(argv[++i], &end, 10);
 			if (!end || *end || port < 1 || port > 65535)
@@ -2036,6 +2290,8 @@ int main(int argc, char **argv)
 		else
 			return 2;
 	}
+	if (app.group[0])
+		snprintf(app.voice_object, sizeof(app.voice_object), "qmodem.voip.%s", app.group);
 	if (app.outbound != !strcmp(app.direction, "outbound"))
 		return 2;
 	app.media_sock.fd = -1;
@@ -2043,6 +2299,7 @@ int main(int argc, char **argv)
 	app.rtp_fd_event.fd = -1;
 	app.rtp_fd = -1;
 	app.media_attach_timeout.cb = media_attach_retry;
+	app.lan_bye_timeout.cb = lan_bye_wait;
 	app.outbound_register_retry.cb = outbound_register_retry;
 	qmodem_voip_sip_registration_retry_init(&app.registration_retry);
 	app.media_revision = (uint64_t)time(NULL);
@@ -2107,7 +2364,8 @@ int main(int argc, char **argv)
 		return 1;
 	ubus_add_uloop(app.ubus);
 	(void)snprintf(app.ubus_object_name, sizeof(app.ubus_object_name),
-		"qmodem.sip.%s", app.direction);
+		app.group[0] ? "qmodem.sip.%s.%s" : "qmodem.sip.%s",
+		app.group[0] ? app.group : app.direction, app.direction);
 	app.ubus_object.name = app.ubus_object_name;
 	app.ubus_object.type = &sip_object_type;
 	app.ubus_object.methods = sip_object_type.methods;
@@ -2162,6 +2420,9 @@ int main(int argc, char **argv)
 	uloop_timeout_cancel(&app.outbound_register_retry);
 	stop_media();
 	remember_outbound_invite(NULL);
+	if (app.lan_bye_pending)
+		lan_bye_flush();
+	remember_lan_answer(NULL);
 	uloop_done();
 	ubus_free(app.ubus);
 	if (app.regc) {

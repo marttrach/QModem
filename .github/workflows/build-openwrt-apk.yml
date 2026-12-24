@@ -5,8 +5,14 @@ on:
   schedule:
     - cron: "0 2 * * *"
   push:
+    branches: ["**"]
+    # A tag such as openwrt-25.12.7 builds and releases that version; GitHub ignores paths for tags.
+    tags: ["openwrt-*"]
     paths:
       - ".github/workflows/build-openwrt-apk.yml"
+
+# Runs share one release per version, so they must not overlap.
+concurrency: build-openwrt-apk
 
 env:
   TZ: Asia/Shanghai
@@ -18,13 +24,17 @@ jobs:
       version: ${{ steps.detect.outputs.version }}
       build: ${{ steps.detect.outputs.build }}
     steps:
-      - name: Find the latest OpenWrt stable version
+      - name: Find the OpenWrt version to build
         id: detect
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(curl -fsSL https://downloads.openwrt.org/.versions.json | jq -r .stable_version)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected stable version: $version" >&2; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=${GITHUB_REF_NAME#openwrt-}
+          else
+            version=$(curl -fsSL https://downloads.openwrt.org/.versions.json | jq -r .stable_version)
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected OpenWrt version: $version" >&2; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           # Only the daily check skips a version; a manual run rebuilds it from the current commit.
           if [ "$GITHUB_EVENT_NAME" = schedule ] && gh release view "openwrt-$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -146,7 +156,7 @@ jobs:
   release:
     needs: [detect, build]
     # Any failed architecture fails build, so a release always has all of them.
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
